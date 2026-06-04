@@ -11,21 +11,26 @@ from sklearn.metrics.pairwise import cosine_similarity
 from sklearn.decomposition import TruncatedSVD
 
 # ---------- CONFIG ----------
-load_dotenv()  # load .env file
+load_dotenv()
+
 TMDB_API_KEY = os.getenv("TMDB_API_KEY")
-DEFAULT_POSTER = "https://via.placeholder.com/300x450?text=No+Image"
-
-
+DEFAULT_POSTER = (
+    "https://dummyimage.com/300x450/"
+    "222222/ffffff&text=Poster+Unavailable"
+)
 # ---------- DATA LOADING ----------
 @st.cache_data
 def load_data():
     files = os.listdir(".")
-    if "tmdb_5000_movies.csv" in files and "tmdb_5000_credits.csv" in files:
+
+    if (
+        "tmdb_5000_movies.csv" in files
+        and "tmdb_5000_credits.csv" in files
+    ):
         movies = pd.read_csv("tmdb_5000_movies.csv")
         credits = pd.read_csv("tmdb_5000_credits.csv")
         return movies, credits, True
 
-    # Fallback demo data
     demo_movies = pd.DataFrame({
         "title": ["Avatar", "Titanic", "Star Wars", "Avengers", "Inception"],
         "genres": [["Action Adventure SciFi"],
@@ -39,10 +44,11 @@ def load_data():
                      ["superheroes"],
                      ["dream heist"]]
     })
+
     return demo_movies, pd.DataFrame(), False
 
 
-# ---------- PREPROCESSING ----------
+# ---------- HELPERS ----------
 def safe_convert(text, func):
     try:
         return func(ast.literal_eval(text))
@@ -55,13 +61,16 @@ def convert(text):
 
 
 def convert3(text):
-    L, c = [], 0
+    L = []
+    count = 0
+
     for i in safe_convert(text, lambda x: x):
-        if c < 3:
+        if count < 3:
             L.append(i["name"])
-            c += 1
+            count += 1
         else:
             break
+
     return L
 
 
@@ -76,17 +85,33 @@ def collapse(L):
     return [i.replace(" ", "") for i in L if isinstance(i, str)]
 
 
+# ---------- PROCESS ----------
 @st.cache_data
-def process_data(movies, credits, have_full_data: bool):
+def process_data(movies, credits, have_full_data):
+
     if movies.empty:
         return pd.DataFrame()
 
-    if have_full_data and not credits.empty and "title" in credits.columns:
-        movies = movies.merge(credits, on="title", how="inner")
+    if have_full_data and not credits.empty:
+        movies = movies.merge(
+            credits,
+            on="title",
+            how="inner"
+        )
 
-    cols = ["movie_id", "title", "overview", "genres",
-            "keywords", "cast", "crew"]
-    movies = movies[[c for c in cols if c in movies.columns]]
+    cols = [
+        "movie_id",
+        "title",
+        "overview",
+        "genres",
+        "keywords",
+        "cast",
+        "crew",
+    ]
+
+    movies = movies[
+        [c for c in cols if c in movies.columns]
+    ]
 
     movies = movies.dropna(subset=["overview"]).head(2000)
 
@@ -103,118 +128,208 @@ def process_data(movies, credits, have_full_data: bool):
     if "crew" in movies.columns:
         movies["crew"] = movies["crew"].apply(fetch_director)
 
-    movies["overview"] = movies["overview"].fillna("").apply(
-        lambda x: x.split()[:20] if isinstance(x, str) else x
+    movies["overview"] = movies["overview"].apply(
+        lambda x: x.split()[:20]
     )
 
     tag_cols = ["overview"]
+
     for c in ["genres", "keywords", "cast", "crew"]:
         if c in movies.columns:
             tag_cols.append(c)
 
-    movies["tags"] = movies[tag_cols].apply(lambda row: sum(row, []), axis=1)
-    movies["tags"] = movies["tags"].apply(lambda x: " ".join(x).lower())
+    movies["tags"] = movies[tag_cols].apply(
+        lambda row: sum(row, []),
+        axis=1,
+    )
+
+    movies["tags"] = movies["tags"].apply(
+        lambda x: " ".join(x).lower()
+    )
 
     return movies
 
 
-# ---------- MODEL BUILDING ----------
+# ---------- MODEL ----------
 @st.cache_data
 def build_model(movies):
+
     if movies.empty:
         return None, movies
 
-    tfidf = TfidfVectorizer(max_features=3000, stop_words="english")
-    vector = tfidf.fit_transform(movies["tags"]).toarray()
+    tfidf = TfidfVectorizer(
+        max_features=3000,
+        stop_words="english"
+    )
 
-    svd = TruncatedSVD(n_components=30, random_state=42)
-    vector_reduced = svd.fit_transform(vector)
+    vector = tfidf.fit_transform(
+        movies["tags"]
+    ).toarray()
 
-    similarity = cosine_similarity(vector_reduced)
+    svd = TruncatedSVD(
+        n_components=30,
+        random_state=42
+    )
+
+    reduced = svd.fit_transform(vector)
+
+    similarity = cosine_similarity(reduced)
+
     return similarity, movies
 
 
+# ---------- RECOMMEND ----------
 def recommend(movie, similarity, movies):
-    if similarity is None or movies.empty:
-        return []
 
     try:
-        index = np.where(
-            movies["title"].str.contains(movie, case=False, na=False)
+        idx = np.where(
+            movies["title"]
+            .str.contains(movie, case=False)
         )[0][0]
+
         distances = sorted(
-            list(enumerate(similarity[index])),
+            list(enumerate(similarity[idx])),
             reverse=True,
             key=lambda x: x[1]
         )
+
         return [i[0] for i in distances[1:6]]
+
     except Exception:
         return []
 
 
-# ---------- POSTER FETCH ----------
-def fetch_poster(movie_id: int) -> str:
-    if not TMDB_API_KEY:
-        return ""
+# ---------- POSTER ----------
+def fetch_poster_by_title(title):
 
-    url = f"https://api.themoviedb.org/3/movie/{movie_id}"
-    params = {"api_key": TMDB_API_KEY, "language": "en-US"}
+    if not TMDB_API_KEY:
+        return DEFAULT_POSTER
 
     try:
-        response = requests.get(url, params=params, timeout=5)
-        response.raise_for_status()
+
+        clean_title = (
+            title.replace("³", "3")
+                 .replace("²", "2")
+                 .strip()
+        )
+
+        url = "https://api.themoviedb.org/3/search/movie"
+
+        response = requests.get(
+            url,
+            params={
+                "api_key": TMDB_API_KEY,
+                "query": clean_title,
+                "include_adult": False
+            },
+            timeout=10
+        )
+
+        if response.status_code != 200:
+            return DEFAULT_POSTER
+
         data = response.json()
-        poster_path = data.get("poster_path")
-        if not poster_path:
-            return ""
-        return "https://image.tmdb.org/t/p/w500" + poster_path
+
+        results = data.get("results", [])
+
+        if len(results) > 0:
+
+            for movie in results:
+
+                poster_path = movie.get("poster_path")
+
+                if poster_path:
+                    return (
+                        f"https://image.tmdb.org/t/p/w500"
+                        f"{poster_path}"
+                    )
+
+        return DEFAULT_POSTER
+
     except Exception:
-        return ""
+        return DEFAULT_POSTER
+# ---------- UI ----------
+st.set_page_config(
+    page_title="Movie Recommender",
+    layout="wide"
+)
 
-
-# ---------- STREAMLIT UI ----------
-st.set_page_config(page_title="MovieLens", layout="wide")
 st.title("🎬 Movie Recommender")
-st.markdown("**TF‑IDF + SVD | Uses local TMDB CSV files if present**")
+
+st.markdown(
+    "**TF-IDF + SVD | Uses local TMDB CSV files if present**"
+)
 
 movies_raw, credits_raw, have_full_data = load_data()
-movies_df = process_data(movies_raw, credits_raw, have_full_data)
-similarity_df, movies_df = build_model(movies_df)
 
-st.sidebar.header("📈 Stats")
-st.sidebar.metric("Movies", len(movies_df))
-st.sidebar.metric("Vector Dim", 30)
+movies_df = process_data(
+    movies_raw,
+    credits_raw,
+    have_full_data
+)
 
-col1, col2 = st.columns([1, 3])
+similarity, movies_df = build_model(movies_df)
 
-with col1:
-    if not movies_df.empty:
-        options = movies_df["title"].tolist()
+
+
+if "movie_id" in movies_df.columns:
+    st.write("Sample Movie IDs")
+    st.dataframe(movies_df[["title", "movie_id"]].head())
+else:
+    st.error("movie_id column not found!")
+
+st.sidebar.header("Stats")
+
+st.sidebar.metric(
+    "Movies",
+    len(movies_df)
+)
+
+st.sidebar.metric(
+    "Vector Dimension",
+    30
+)
+
+selected_movie = st.selectbox(
+    "🎥 Select Movie",
+    movies_df["title"].tolist()
+)
+
+if st.button("🔍 Recommend!"):
+
+    recommendations = recommend(
+        selected_movie,
+        similarity,
+        movies_df
+    )
+
+    if recommendations:
+
+        st.success(
+            f"Top picks for '{selected_movie}'"
+        )
+
+        cols = st.columns(5)
+
+        for col, idx in zip(cols, recommendations):
+
+            movie = movies_df.iloc[idx]
+
+            title = movie["title"]
+
+            with col:
+
+               st.write(title)
+
+               poster = fetch_poster_by_title(title)
+
+               st.image(
+                  poster,
+                  use_container_width=True
+    )
+
     else:
-        options = ["Avatar"]
-    selected = st.selectbox("🎥 Movie:", options)
 
-with col2:
-    if st.button("🔍 Recommend!", type="primary"):
-        rec_indices = recommend(selected, similarity_df, movies_df)
-        if rec_indices:
-            st.success(f"**Top picks for '{selected}':**")
-
-            cols = st.columns(5)
-            for col, idx in zip(cols, rec_indices):
-                row = movies_df.iloc[idx]
-                title = row["title"]
-                movie_id = row.get("movie_id", None)
-
-                with col:
-                    st.text(title)
-                    if movie_id is not None:
-                        poster_url = fetch_poster(int(movie_id))
-                        if poster_url:
-                            st.image(poster_url, use_container_width=True)
-                        else:
-                            st.image(DEFAULT_POSTER, use_container_width=True)
-        else:
-            st.warning("No recommendations found. Try another title.")
-
-st.markdown("---")
+        st.warning(
+            "No recommendations found."
+        )
